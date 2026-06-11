@@ -1,8 +1,6 @@
-"""Stock data tools — 东方财富 API (搜索 + K线 + 指数行情)."""
+"""Stock data tools — 新浪财经实时 + 东方财富K线/搜索."""
 import json
-import os
 import subprocess
-import time
 from datetime import datetime, timedelta
 from pathlib import Path
 from urllib.parse import quote
@@ -13,52 +11,68 @@ load_dotenv(Path(__file__).parent.parent / ".env")
 
 # ── constants ───────────────────────────────────────────────────
 EASTMONEY_KLINE = "https://push2his.eastmoney.com/api/qt/stock/kline/get"
-EASTMONEY_SPOT = "https://push2.eastmoney.com/api/qt/clist/get"
 SEARCH_API = "https://searchapi.eastmoney.com/api/suggest/get"
 SEARCH_TOKEN = "D43BF722C8E33BDC906FB84D85E326E8"
+SINA_API = "http://hq.sinajs.cn/list="
 
-CURL_CMD = ["curl", "-s", "--connect-timeout", "10", "-H", "User-Agent: Mozilla/5.0"]
 
-
-def _curl(url: str) -> dict | None:
-    """GET url via system curl, return parsed JSON."""
+def _sina_fetch(codes: list[str]) -> dict[str, list[str]]:
+    """Fetch real-time data from Sina. codes like ['sh600519','sz000001','sh000001'].
+    Returns {code: [name, open, price, pre_close, high, low, volume, amount, ...]}"""
+    query = ",".join(codes)
     try:
-        r = subprocess.run([*CURL_CMD, url],
-                           capture_output=True, text=True, timeout=18)
-        if r.returncode == 0 and r.stdout.strip():
-            return json.loads(r.stdout)
+        r = subprocess.run(
+            ["curl", "-s", f"{SINA_API}{query}", "--connect-timeout", "8",
+             "-H", "Referer: https://finance.sina.com.cn"],
+            capture_output=True, timeout=15,
+        )
+        raw = r.stdout.decode("gbk", errors="replace")
+        result = {}
+        for line in raw.strip().split("\n"):
+            if '"' not in line:
+                continue
+            # "var hq_str_sh600519="数据"
+            code_part = line.split("=")[0].replace("var hq_str_", "")
+            data_str = line.split('"')[1] if '"' in line else ""
+            result[code_part] = data_str.split(",")
+        return result
     except Exception:
-        pass
-    return None
+        return {}
+
+
+def _sn(code: str) -> str:
+    """Convert 6-digit code to Sina format: sh600519 / sz000001."""
+    return f"sh{code}" if code.startswith(("6", "9")) else f"sz{code}"
 
 
 # ── resolve ─────────────────────────────────────────────────────
 
-def _resolve(query: str) -> tuple[str, str, str] | None:
-    """Resolve name/code → (code, name, market). Market: '1'=SH, '0'=SZ."""
+def _resolve(query: str) -> tuple[str, str] | None:
+    """Resolve name/code → (code, name)."""
     q = query.strip()
-    # direct code match
     if q.isdigit() and len(q) == 6:
-        market = "1" if q.startswith(("6", "9")) else "0"
-        encoded = quote(q, safe="")
-        url = f"{SEARCH_API}?input={encoded}&type=14&token={SEARCH_TOKEN}&count=3"
-        data = _curl(url)
-        if data:
-            results = data.get("QuotationCodeTable", {}).get("Data", [])
-            for r in results:
-                if r.get("Code") == q or r.get("UnifiedCode") == q:
-                    return r["Code"], r["Name"], str(r.get("MktNum", market))
-        return q, q, market  # fallback: use code as name
-
-    # name search (Chinese / English)
+        # try Sina to get name
+        data = _sina_fetch([_sn(q)])
+        sn_key = _sn(q)
+        if sn_key in data and data[sn_key]:
+            return q, data[sn_key][0]
+        return q, q
+    # search via eastmoney
     encoded = quote(q, safe="")
     url = f"{SEARCH_API}?input={encoded}&type=14&token={SEARCH_TOKEN}&count=5"
-    data = _curl(url)
-    if data:
+    try:
+        r = subprocess.run(
+            ["curl", "-s", url, "--connect-timeout", "10",
+             "-H", "User-Agent: Mozilla/5.0"],
+            capture_output=True, text=True, timeout=15,
+        )
+        data = json.loads(r.stdout) if r.stdout.strip() else {}
         results = data.get("QuotationCodeTable", {}).get("Data", [])
         if results:
-            r = results[0]
-            return r["Code"], r["Name"], str(r.get("MktNum", "1"))
+            r0 = results[0]
+            return r0.get("Code", q), r0.get("Name", q)
+    except Exception:
+        pass
     return None
 
 
@@ -73,43 +87,29 @@ def _is_trading() -> bool:
 # ── public tools ────────────────────────────────────────────────
 
 def get_realtime_price(query: str) -> str:
-    """Get real-time stock price. query: code (600519) or name (贵州茅台)."""
+    """Get real-time stock price by name or code. Data source: Sina."""
     resolved = _resolve(query)
     if not resolved:
-        return f"未找到股票 '{query}'，请用6位代码（如 600519）或名称（如 贵州茅台）查询"
+        return f"未找到股票 '{query}'"
 
-    code, name, market = resolved
-    secid = f"{market}.{code}"
-    today = datetime.now().strftime("%Y%m%d")
-    yesterday = (datetime.now() - timedelta(days=5)).strftime("%Y%m%d")
+    code, name = resolved
+    sn_code = _sn(code)
+    data = _sina_fetch([sn_code])
 
-    url = (f"{EASTMONEY_KLINE}?secid={secid}&klt=101&fqt=1"
-           f"&beg={yesterday}&end={today}&lmt=2"
-           f"&fields1=f1,f2,f3,f4,f5,f6"
-           f"&fields2=f51,f52,f53,f54,f55,f56,f57")
-    data = _curl(url)
-    if not data:
+    if sn_code not in data or not data[sn_code] or not data[sn_code][0]:
         return f"查询 {name}({code}) 失败，请重试"
 
-    klines = data.get("data", {}).get("klines", [])
-    if not klines:
-        return f"{name}({code}) 暂无行情数据"
-
-    # latest bar
-    parts = klines[-1].split(",")
-    open_p, close, high, low = float(parts[1]), float(parts[2]), float(parts[3]), float(parts[4])
-    volume = float(parts[5])
-    amount = float(parts[6]) if len(parts) > 6 else 0
-
-    # prev close
-    pre_close = open_p
-    if len(klines) >= 2:
-        pre_close = float(klines[-2].split(",")[2])
-
-    chg_amt = close - pre_close
+    d = data[sn_code]
+    # Sina fields: 0=name, 1=open, 2=close/price, 3=pre_close, 4=high, 5=low
+    price = float(d[2]) if len(d) > 2 else 0
+    open_p = float(d[1]) if len(d) > 1 else 0
+    pre_close = float(d[3]) if len(d) > 3 else 0
+    high = float(d[4]) if len(d) > 4 else 0
+    low = float(d[5]) if len(d) > 5 else 0
+    chg_amt = price - pre_close
     chg_pct = (chg_amt / pre_close * 100) if pre_close else 0
-
-    # amplitude
+    volume = float(d[7]) / 100 if len(d) > 7 and d[7] else 0  # 手
+    amount = float(d[8]) / 10000 if len(d) > 8 and d[8] else 0  # 万 → 亿
     amp = (high - low) / pre_close * 100 if pre_close else 0
 
     arrow = "🔺" if chg_pct > 0 else "🔻" if chg_pct < 0 else "➖"
@@ -119,31 +119,32 @@ def get_realtime_price(query: str) -> str:
         "",
         "| 指标 | 数值 |",
         "|------|------|",
-        f"| 最新价 | **¥{close:.2f}** {arrow} |",
+        f"| 最新价 | **¥{price:.2f}** {arrow} |",
         f"| 涨跌幅 | **{chg_pct:+.2f}%** ({chg_amt:+.2f}) |",
         f"| 今开 / 昨收 | ¥{open_p:.2f} / ¥{pre_close:.2f} |",
         f"| 最高 / 最低 | ¥{high:.2f} / ¥{low:.2f} |",
         f"| 振幅 | {amp:.2f}% |",
-        f"| 成交量 | {volume/10000:.0f} 万手 |",
-        f"| 成交额 | {amount/1e8:.2f} 亿 |" if amount else "",
     ]
-    lines = [l for l in lines if l]
+    if volume:
+        lines.append(f"| 成交量 | {volume:.0f} 手 |")
+    if amount:
+        lines.append(f"| 成交额 | {amount:.4f} 亿 |")
     trading = "🟢 交易中" if _is_trading() else "⚪ 已收盘"
-    lines.append(f"\n> 📡 东方财富 · {datetime.now().strftime('%H:%M:%S')} · {trading}")
+    lines.append(f"\n> 📡 新浪财经 · {datetime.now().strftime('%H:%M:%S')} · {trading}")
     return "\n".join(lines)
 
 
 def get_kline(query: str, period: str = "daily", days: int = 20) -> str:
-    """Get historical K-line. period: daily/weekly/monthly."""
+    """Get historical K-line via eastmoney. period: daily/weekly/monthly."""
     resolved = _resolve(query)
     if not resolved:
         return f"未找到股票 '{query}'"
 
-    code, name, market = resolved
+    code, name = resolved
+    market = "1" if code.startswith(("6", "9")) else "0"
     secid = f"{market}.{code}"
     period_map = {"daily": "101", "weekly": "102", "monthly": "103"}
     klt = period_map.get(period, "101")
-
     beg = (datetime.now() - timedelta(days=days * 4 + 100)).strftime("%Y%m%d")
     end = datetime.now().strftime("%Y%m%d")
 
@@ -151,28 +152,33 @@ def get_kline(query: str, period: str = "daily", days: int = 20) -> str:
            f"&beg={beg}&end={end}&lmt={days}"
            f"&fields1=f1,f2,f3,f4,f5,f6"
            f"&fields2=f51,f52,f53,f54,f55,f56,f57")
-    data = _curl(url)
-    if not data:
-        return f"查询 {name}({code}) K线失败"
+    try:
+        r = subprocess.run(
+            ["curl", "-s", url, "--connect-timeout", "10",
+             "-H", "User-Agent: Mozilla/5.0"],
+            capture_output=True, text=True, timeout=18,
+        )
+        data = json.loads(r.stdout) if r.stdout.strip() else {}
+    except Exception:
+        return f"查询 {name}({code}) K线失败 — 数据源暂时不可用"
 
     klines = data.get("data", {}).get("klines", [])
     if not klines:
-        return f"{name}({code}) 暂无历史数据"
+        return f"{name}({code}) 暂无K线数据"
 
     parsed = []
     for line in klines[-days:]:
         parts = line.split(",")
         if len(parts) >= 6:
             parsed.append({
-                "date": parts[0][-5:],
-                "open": float(parts[1]), "close": float(parts[2]),
-                "high": float(parts[3]), "low": float(parts[4]),
-                "vol": float(parts[5]) / 10000,
+                "date": parts[0][-5:], "open": float(parts[1]),
+                "close": float(parts[2]), "high": float(parts[3]),
+                "low": float(parts[4]), "vol": float(parts[5]) / 10000,
                 "chg": float(parts[6]) if len(parts) > 6 else 0,
             })
 
     lines = [
-        f"📊 **{name}** ({code}) 近{len(parsed)}根K线",
+        f"📊 **{name}** ({code}) 近{len(parsed)}K",
         "",
         "| 日期 | 开盘 | 收盘 | 最高 | 最低 | 涨跌幅 | 成交量(万) |",
         "|------|------|------|------|------|--------|------------|",
@@ -199,51 +205,25 @@ def get_kline(query: str, period: str = "daily", days: int = 20) -> str:
 
 
 def get_market_overview() -> str:
-    """Get major indices: 上证, 深成指, 创业板, 科创50."""
-    indices = [
-        ("上证指数", "1.000001"),
-        ("深证成指", "0.399001"),
-        ("创业板指", "0.399006"),
-        ("科创50", "1.000688"),
-    ]
-    today = datetime.now().strftime("%Y%m%d")
-    yesterday = (datetime.now() - timedelta(days=6)).strftime("%Y%m%d")
-
-    results = []
-    for name, secid in indices:
-        url = (f"{EASTMONEY_KLINE}?secid={secid}&klt=101&fqt=1"
-               f"&beg={yesterday}&end={today}&lmt=2"
-               f"&fields1=f1,f2,f3,f4,f5,f6"
-               f"&fields2=f51,f52,f53,f54,f55,f56,f57")
-        data = _curl(url)
-        if data:
-            klines = data.get("data", {}).get("klines", [])
-            if klines:
-                parts = klines[-1].split(",")
-                close = float(parts[2])
-                amount = float(parts[6]) if len(parts) > 6 else 0
-                pre_close = close
-                if len(klines) >= 2:
-                    pre_close = float(klines[-2].split(",")[2])
-                chg_pct = (close - pre_close) / pre_close * 100 if pre_close else 0
-                arrow = "🔺" if chg_pct > 0 else "🔻" if chg_pct < 0 else "➖"
-                results.append({
-                    "name": name,
-                    "price": f"{close:.2f}",
-                    "chg": f"{arrow} {chg_pct:+.2f}%",
-                    "amount": f"{amount/1e8:.0f}亿" if amount else "N/A",
-                })
-
-    if not results:
-        return "查询市场数据失败，请重试"
+    """Get major indices via Sina."""
+    codes = ["sh000001", "sz399001", "sz399006", "sh000688"]
+    names = ["上证指数", "深证成指", "创业板指", "科创50"]
+    data = _sina_fetch(codes)
 
     lines = ["📊 **市场概览**", "",
-             "| 指数 | 最新 | 涨跌幅 | 成交额 |",
-             "|------|------|--------|--------|"]
-    for r in results:
-        lines.append(f"| {r['name']} | {r['price']} | {r['chg']} | {r['amount']} |")
+             "| 指数 | 最新 | 涨跌幅 |",
+             "|------|------|--------|"]
+    for i, code in enumerate(codes):
+        if code in data and data[code] and len(data[code]) > 3:
+            d = data[code]
+            price = float(d[2])
+            pre = float(d[3]) if len(d) > 3 else price
+            chg = (price - pre) / pre * 100 if pre else 0
+            arrow = "🔺" if chg > 0 else "🔻" if chg < 0 else "➖"
+            lines.append(f"| {names[i]} | {price:.2f} | {arrow} {chg:+.2f}% |")
+
     trading = "🟢 交易中" if _is_trading() else "⚪ 已收盘"
-    lines.append(f"\n> 📡 东方财富 · {datetime.now().strftime('%H:%M:%S')} · {trading}")
+    lines.append(f"\n> 📡 新浪财经 · {datetime.now().strftime('%H:%M:%S')} · {trading}")
     return "\n".join(lines)
 
 
@@ -251,9 +231,15 @@ def search_stock(keyword: str) -> str:
     """Search stocks by name or code."""
     encoded = quote(keyword.strip(), safe="")
     url = f"{SEARCH_API}?input={encoded}&type=14&token={SEARCH_TOKEN}&count=15"
-    data = _curl(url)
-    if not data:
-        return f"搜索 '{keyword}' 失败，请重试"
+    try:
+        r = subprocess.run(
+            ["curl", "-s", url, "--connect-timeout", "10",
+             "-H", "User-Agent: Mozilla/5.0"],
+            capture_output=True, text=True, timeout=15,
+        )
+        data = json.loads(r.stdout) if r.stdout.strip() else {}
+    except Exception:
+        return f"搜索 '{keyword}' 失败"
 
     results = data.get("QuotationCodeTable", {}).get("Data", [])
     if not results:

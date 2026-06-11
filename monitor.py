@@ -10,7 +10,7 @@ from pathlib import Path
 from apscheduler.schedulers.background import BackgroundScheduler
 from dotenv import load_dotenv
 
-from tools.stock_tools import _resolve, _curl, EASTMONEY_KLINE
+from tools.stock_tools import _resolve, _sina_fetch, _sn
 
 load_dotenv(Path(__file__).parent / ".env")
 
@@ -33,20 +33,21 @@ _scheduler: BackgroundScheduler | None = None
 
 # ── price fetcher ────────────────────────────────────────────────
 
-def _get_current_price(code: str, market: str) -> float | None:
-    """Get latest price for a stock."""
-    secid = f"{market}.{code}"
-    today = datetime.now().strftime("%Y%m%d")
-    before = (datetime.now() - timedelta(days=3)).strftime("%Y%m%d")
-    url = (f"{EASTMONEY_KLINE}?secid={secid}&klt=101&fqt=1"
-           f"&beg={before}&end={today}&lmt=1"
-           f"&fields1=f1,f2,f3,f4,f5,f6"
-           f"&fields2=f51,f52,f53,f54,f55,f56,f57")
-    data = _curl(url)
-    if data:
-        klines = data.get("data", {}).get("klines", [])
-        if klines:
-            return float(klines[-1].split(",")[2])
+def _get_current_price(code: str) -> float | None:
+    """Get latest price for a stock via Sina."""
+    sn_code = _sn(code)
+    data = _sina_fetch([sn_code])
+    if sn_code in data and data[sn_code] and len(data[sn_code]) > 3:
+        return float(data[sn_code][2])  # index 2 = current price
+    return None
+
+
+def _get_prev_close(code: str) -> float | None:
+    """Get previous close price."""
+    sn_code = _sn(code)
+    data = _sina_fetch([sn_code])
+    if sn_code in data and data[sn_code] and len(data[sn_code]) > 3:
+        return float(data[sn_code][3])  # index 3 = previous close
     return None
 
 
@@ -147,9 +148,8 @@ def check_all_alerts():
             except (ValueError, TypeError):
                 pass
 
-        # get market
-        market = "1" if code.startswith(("6", "9")) else "0"
-        price = _get_current_price(code, market)
+        # get current price
+        price = _get_current_price(code)
         if price is None:
             continue
 
@@ -163,8 +163,7 @@ def check_all_alerts():
             triggered = True
             direction = "跌破"
         elif ctype == "change_pct":
-            # 取前一天收盘价算涨跌幅
-            pre_price = _get_prev_close(code, market)
+            pre_price = _get_prev_close(code)
             if pre_price:
                 chg = (price - pre_price) / pre_price * 100
                 if abs(chg) > abs(threshold):
@@ -184,25 +183,6 @@ def check_all_alerts():
             _notify(subject, body, email)
             mark_triggered(aid)
             print(f"[monitor] ALERT #{aid}: {name} {direction} ¥{price:.2f}")
-
-
-def _get_prev_close(code: str, market: str) -> float | None:
-    """Get previous close price."""
-    secid = f"{market}.{code}"
-    before = (datetime.now() - timedelta(days=5)).strftime("%Y%m%d")
-    today = datetime.now().strftime("%Y%m%d")
-    url = (f"{EASTMONEY_KLINE}?secid={secid}&klt=101&fqt=1"
-           f"&beg={before}&end={today}&lmt=2"
-           f"&fields1=f1,f2,f3,f4,f5,f6"
-           f"&fields2=f51,f52,f53,f54,f55,f56,f57")
-    data = _curl(url)
-    if data:
-        klines = data.get("data", {}).get("klines", [])
-        if len(klines) >= 2:
-            return float(klines[-2].split(",")[2])
-        elif klines:
-            return float(klines[0].split(",")[2])
-    return None
 
 
 # ── scheduler ────────────────────────────────────────────────────
